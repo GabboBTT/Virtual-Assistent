@@ -301,7 +301,11 @@ PAGINA = """<!doctype html>
 (() => {
   const $ = id => document.getElementById(id);
   const risp = $("risposta"), dom = $("domanda");
-  let ws = null, attesa = 500, chiuso = false;
+  let ws = null, attesa = 500, chiuso = false, nascostaDa = 0;
+  // Titolo della scheda: se la pagina è in background (es. sei su Notion) segnala
+  // che è arrivata una domanda o una risposta, visibile nell'elenco delle schede.
+  const TITOLO = "Note";
+  const segnala = t => { if (document.hidden) document.title = t; };
   let fs = 26;
   try { fs = parseInt(localStorage.getItem("fs")) || 26; } catch (e) {}
   const font = d => { fs = Math.max(14, Math.min(60, fs + d));
@@ -326,9 +330,11 @@ PAGINA = """<!doctype html>
       case "domanda":
         dom.textContent = m.testo; dom.classList.remove("anteprima");
         if (navigator.vibrate) navigator.vibrate(60);
+        segnala("● Domanda… — Note");
         break;
       case "nuova_risposta": risp.textContent = ""; break;
-      case "token": risp.appendChild(document.createTextNode(m.testo)); scorri(); break;
+      case "token": risp.appendChild(document.createTextNode(m.testo)); scorri();
+        segnala("● Risposta pronta — Note"); break;
       case "errore": aggiungiErrore(m.testo); scorri(); break;
       case "chiuso":
         chiuso = true; risp.style.display = "none"; dom.style.display = "none";
@@ -336,17 +342,22 @@ PAGINA = """<!doctype html>
     }
   }
 
-  function connetti() {
-    if (ws && ws.readyState < 2) return;     // già connesso o in connessione
-    ws = new WebSocket(location.href.replace(/^http/, "ws").replace(/[?#].*$/, "")
-                       .replace(/\\/?$/, "/ws"));
-    ws.onopen = () => { $("punto").classList.add("ok"); attesa = 500; };
-    ws.onmessage = e => { try { applica(JSON.parse(e.data)); } catch (err) {} };
-    ws.onclose = () => {
+  function connetti(forza) {
+    if (!forza && ws && ws.readyState < 2) return;   // già connesso o in connessione
+    if (ws) { const vecchio = ws; ws = null; try { vecchio.close(); } catch (e) {} }
+    const s = new WebSocket(location.href.replace(/^http/, "ws").replace(/[?#].*$/, "")
+                            .replace(/\\/?$/, "/ws"));
+    ws = s;
+    // Ogni (ri)connessione riceve dal PC lo stato completo: domanda e risposta attuali.
+    s.onopen = () => { if (ws === s) { $("punto").classList.add("ok"); attesa = 500; } };
+    s.onmessage = e => { if (ws === s) try { applica(JSON.parse(e.data)); } catch (err) {} };
+    s.onclose = () => {
+      if (ws !== s) return;                  // socket vecchio, già sostituito
       $("punto").classList.remove("ok");
       if (chiuso) return;
       $("status").textContent = "Disconnesso dal PC, riprovo…";
-      setTimeout(connetti, attesa); attesa = Math.min(attesa * 2, 5000);
+      setTimeout(() => { if (ws === s) connetti(true); }, attesa);
+      attesa = Math.min(attesa * 2, 5000);
     };
   }
   const invia = azione => { if (ws && ws.readyState === 1) ws.send(JSON.stringify({azione})); };
@@ -358,9 +369,19 @@ PAGINA = """<!doctype html>
     if (confirm("Terminare la sessione? Il PC salverà gli appunti e chiuderà l'assistente."))
       invia("termina");
   };
+  // In background il telefono può sospendere la pagina e lasciare il collegamento
+  // "morto" anche se risulta aperto: al ritorno, dopo più di 2 s, mi ricollego
+  // sempre, così domanda e risposta sono subito quelle aggiornate.
+  const torna = () => {
+    document.title = TITOLO;
+    if (chiuso) return;
+    if (nascostaDa && Date.now() - nascostaDa > 2000) connetti(true); else connetti();
+    nascostaDa = 0;
+  };
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && (!ws || ws.readyState > 1) && !chiuso) connetti();
+    if (document.hidden) nascostaDa = Date.now(); else torna();
   });
+  window.addEventListener("pageshow", e => { if (e.persisted) connetti(true); });
   connetti();
 })();
 </script>

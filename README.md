@@ -174,6 +174,8 @@ Per quando sul PC non deve comparire nulla, ad esempio se condividi l'intero sch
 
 La pagina ha i pulsanti **A− / A+** per il testo, **Riavvia audio** (dopo un cambio di cuffie) e **Termina**. Su Android il telefono vibra brevemente a ogni nuova domanda. Se il telefono va in standby si ricollega da solo quando lo riaccendi; conviene comunque allungare lo spegnimento automatico dello schermo.
 
+Puoi anche tenere la pagina **in un'altra scheda** (es. Notion in primo piano): quando arriva una risposta il titolo della scheda diventa **● Risposta pronta**, e appena torni sulla pagina si riallinea subito con l'ultima domanda e risposta, anche se il telefono l'aveva sospesa.
+
 L'indirizzo contiene un codice casuale diverso a ogni avvio: chi è sulla stessa rete non può aprire la pagina senza conoscerlo. In questa modalità l'output del programma va in `sessioni\ultimo_avvio.log`.
 
 ---

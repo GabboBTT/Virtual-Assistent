@@ -1,7 +1,7 @@
 # Termini tecnici che il docente potrebbe usare, uno per riga (max 100).
 # Deepgram li favorisce un po' (peso basso), utile per nomi propri e sigle.
 # ATTENZIONE: metti solo termini specifici e poco ambigui. Parole comuni o corte
-# (F1, PCA, ReLU, dropout, connection, validation…) vengono inserite dove il docente
+# (F1, PCA, ReLU, dropout, connection, validation, Colab…) vengono inserite dove il docente
 # non le ha dette: in una prova reale "detection" diventava "connection".
 # Le righe con # sono ignorate. Lista per l'orale di Computer Vision (FER-2013);
 # quella di Adv. Cyber è in parole_chiave_cyber.txt.
@@ -19,4 +19,3 @@ scikit-learn
 TensorFlow
 Keras
 Kaggle
-Colab
