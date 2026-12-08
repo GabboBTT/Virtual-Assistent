@@ -48,6 +48,19 @@ LINGUA = "en"   # lingua dell'orale: "en" o "it" (impostata da --lingua)
 
 LINGUE = {"en": "inglese", "it": "italiano"}
 
+# Se il docente non sta facendo una domanda (introduzione, commento, lezione), Claude
+# risponde solo con questo segnale e la risposta non viene mostrata.
+SEGNALE_NESSUNA_DOMANDA_EN = "[no question]"
+SEGNALE_NESSUNA_DOMANDA_IT = "[nessuna domanda]"
+
+
+def e_nessuna_domanda(testo):
+    """True se la risposta è il segnale "nessuna domanda": inizia con '[' oppure lo
+    contiene in fondo a una frase di spiegazione (capita, anche se il prompt lo vieta)."""
+    t = testo.strip().lower()
+    return t.startswith("[") or any(x in t for x in (SEGNALE_NESSUNA_DOMANDA_EN,
+                                                       SEGNALE_NESSUNA_DOMANDA_IT))
+
 # Per l'orale in inglese le istruzioni sono in inglese: con istruzioni e materiale in
 # italiano il modello ogni tanto risponde in italiano.
 SYSTEM_PROMPT_EN = (
@@ -60,7 +73,17 @@ SYSTEM_PROMPT_EN = (
     "as the student would say them. The first sentence is the direct answer. "
     "Use the real choices, numbers and results from the student's material when relevant. "
     "If the question is unclear or off-topic, say so in one line and suggest what to ask "
-    "the examiner to repeat. No bullet points, no markdown."
+    "the examiner to repeat. No bullet points, no markdown. "
+    "If the transcription contains no question or request addressed to the student "
+    "(the examiner is only introducing, commenting, explaining or thinking aloud, e.g. "
+    "\"today we will look at…\", \"we have seen these techniques…\" without asking you "
+    "anything; or asks a rhetorical question and answers it right after, as in a lecture; "
+    "or the sentence breaks off before any request), reply with exactly "
+    f"{SEGNALE_NESSUNA_DOMANDA_EN} and nothing else. Imperative requests (\"tell me about…\", "
+    "\"explain…\", \"walk me through…\") and a question at the end of an introduction ARE "
+    "questions, and so are hand-overs to a topic (\"let's move to the results\", "
+    "\"now the part on…\"): there, answer in 2-3 sentences on that topic. When in doubt, "
+    f"answer. If it is not a question, write ONLY {SEGNALE_NESSUNA_DOMANDA_EN}, never explanations."
 )
 
 SYSTEM_PROMPT = (
@@ -71,7 +94,19 @@ SYSTEM_PROMPT = (
     "prima persona, come potrebbe dirlo lo studente. La prima frase è la "
     "risposta diretta alla domanda. Se la domanda non è chiara o è fuori contesto, "
     "dillo in una sola riga e suggerisci cosa far ripetere al docente. "
-    "Non usare elenchi puntati né markdown."
+    "Non usare elenchi puntati né markdown. "
+    "Se la trascrizione non contiene una domanda o una richiesta rivolta allo studente "
+    "(il docente sta solo introducendo, commentando, spiegando o ragionando ad alta voce, "
+    "per esempio «oggi andremo a vedere…», «queste tecniche le abbiamo viste…», «quindi "
+    "il modello…» senza chiederti nulla; oppure fa una domanda retorica e si risponde da "
+    "solo subito dopo, come in una lezione; oppure la frase si interrompe a metà senza "
+    "ancora una richiesta), rispondi "
+    f"soltanto {SEGNALE_NESSUNA_DOMANDA_IT} e nient'altro. Le richieste all'imperativo "
+    "(«mi parli di…», «spieghi…», «descriva…», «mi dica…») e una domanda alla fine di "
+    "un'introduzione SONO domande, e anche le frasi con cui il docente passa la parola su un "
+    "argomento («passiamo ai risultati», «vediamo la parte su…»): lì rispondi con 2-3 frasi "
+    "su quell'argomento. Nel dubbio, rispondi. Se invece non è una domanda, scrivi SOLO "
+    f"{SEGNALE_NESSUNA_DOMANDA_IT}, mai spiegazioni."
 )
 
 SEGNAPOSTO_CONTESTO = """\
@@ -228,6 +263,10 @@ def costruisci_system(contesto, materiale=""):
         prompt += f"\n\n{intest_materiale}\n{materiale}"
     if LINGUA == "en":
         prompt += "\n\nReminder: always answer in English, 2-3 short sentences."
+    else:
+        prompt += ("\n\nPromemoria: rispondi in italiano con 2-3 frasi brevi, un solo paragrafo, "
+                   "senza elenchi. Prima la risposta diretta, poi al massimo un numero o un "
+                   "dettaglio chiave dal materiale.")
     return prompt
 
 
@@ -276,6 +315,9 @@ def lista_dispositivi():
             print(f"Uscita predefinita : [{uscita['index']}] {uscita['name']}")
             print(f"Loopback usato     : [{lb['index']}] {lb['name']}  "
                   f"({int(lb['defaultSampleRate'])} Hz, {lb['maxInputChannels']} canali)")
+            mic = trova_microfono(p)
+            print(f"Microfono (tu)     : [{mic['index']}] {mic['name']}  "
+                  f"({int(mic['defaultSampleRate'])} Hz, {mic['maxInputChannels']} canali)")
         except ErroreAudio as e:
             print(f"ERRORE: {e}")
             return 1
@@ -291,33 +333,65 @@ def in_mono_int16(dati, canali):
     return a.astype(np.int16).tobytes()
 
 
-class CatturaLoopback:
-    """Apre il loopback e spinge chunk mono int16 (~100 ms) in un asyncio.Queue."""
+def trova_microfono(p):
+    """Microfono predefinito di Windows (WASAPI): serve a trascrivere la tua voce."""
+    import pyaudiowpatch as pyaudio
+    try:
+        wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
+    except OSError:
+        raise ErroreAudio("WASAPI non disponibile su questo sistema.")
+    idx = wasapi.get("defaultInputDevice", -1)
+    if idx is None or idx < 0:
+        raise ErroreAudio("Nessun microfono predefinito trovato.")
+    return p.get_device_info_by_index(idx)
 
-    def __init__(self, loop, coda):
+
+SOGLIA_VOCE_RMS = 300       # sopra questo volume (~-40 dBFS) il docente sta parlando
+SILENZIA_MIC_PER = 0.6      # secondi di "mic muto" dopo l'ultimo suono dalle casse
+
+
+class CatturaLoopback:
+    """Apre il loopback (o il microfono) e spinge chunk mono int16 (~100 ms) in un asyncio.Queue.
+
+    Con `silenzia_se` (funzione che restituisce la cattura del loopback) il microfono manda silenzio
+    mentre dalle casse arriva voce: così, senza cuffie, il docente non finisce trascritto
+    come se fossi tu.
+    """
+
+    def __init__(self, loop, coda, microfono=False, silenzia_se=None):
         self.loop, self.coda = loop, coda
+        self.microfono = microfono
+        self.silenzia_se = silenzia_se
         self.p = self.stream = None
         self.rate = 0
         self.nome = ""
+        self.ultimo_suono = 0.0
 
     def apri(self):
         import pyaudiowpatch as pyaudio
         self.p = pyaudio.PyAudio()
         try:
-            _, lb = trova_loopback(self.p)
-            self.rate = int(lb["defaultSampleRate"])
-            canali = int(lb["maxInputChannels"]) or 2
-            self.nome = lb["name"]
+            dev = trova_microfono(self.p) if self.microfono else trova_loopback(self.p)[1]
+            self.rate = int(dev["defaultSampleRate"])
+            canali = int(dev["maxInputChannels"]) or 2
+            self.nome = dev["name"]
 
             def callback(in_data, frame_count, time_info, status):
                 # Nessun lavoro pesante qui: conversione veloce e consegna al loop.
                 chunk = in_mono_int16(in_data, canali)
+                a = np.frombuffer(chunk, dtype=np.int16).astype(np.float32)
+                ora_ = time.monotonic()
+                if a.size and float(np.sqrt(np.mean(a * a))) > SOGLIA_VOCE_RMS:
+                    self.ultimo_suono = ora_
+                altra = self.silenzia_se() if self.silenzia_se else None
+                if altra is not None and ora_ - altra.ultimo_suono < SILENZIA_MIC_PER:
+                    chunk = bytes(len(chunk))
                 self.loop.call_soon_threadsafe(self.coda.put_nowait, chunk)
                 return (None, pyaudio.paContinue)
 
             self.stream = self.p.open(format=pyaudio.paInt16, channels=canali,
                                       rate=self.rate, input=True,
-                                      input_device_index=lb["index"],
+                                      input_device_index=dev["index"],
                                       frames_per_buffer=int(self.rate * CHUNK_SECONDI),
                                       stream_callback=callback)
         except Exception:
@@ -443,18 +517,26 @@ class Risponditore:
             if time.monotonic() - self.ultimo_uso > 240 and not (self.task and not self.task.done()):
                 await self.riscalda()
 
-    def chiedi(self, domanda):
-        """Nuova domanda: abbandona l'eventuale risposta in corso."""
+    def chiedi(self, domanda, detto=""):
+        """Nuova domanda: abbandona l'eventuale risposta in corso.
+        `detto` è ciò che lo studente ha detto davvero prima della domanda (dal microfono)."""
         if self.task and not self.task.done():
             self.task.cancel()
-        self.task = asyncio.create_task(self._rispondi(domanda))
+        self.task = asyncio.create_task(self._rispondi(domanda, detto))
         return self.task
 
-    async def _rispondi(self, domanda):
+    @staticmethod
+    def _con_detto(domanda, detto):
+        if not detto:
+            return domanda
+        return (f"(What the student actually said just before this question: «{detto}»)\n\n"
+                f"{domanda}")
+
+    async def _rispondi(self, domanda, detto=""):
         messaggi = []
         for d, r in self.storia[-SCAMBI_IN_MEMORIA:]:
             messaggi += [{"role": "user", "content": d}, {"role": "assistant", "content": r}]
-        messaggi.append({"role": "user", "content": domanda})
+        messaggi.append({"role": "user", "content": self._con_detto(domanda, detto)})
         t0 = time.monotonic()
         primo = None
         testo = []
@@ -469,7 +551,7 @@ class Risponditore:
                     testo.append(pezzo)
                     self.on_token(pezzo)
             risposta = "".join(testo).strip()
-            if risposta:
+            if risposta and not e_nessuna_domanda(risposta):
                 self.storia = (self.storia + [(domanda, risposta)])[-SCAMBI_IN_MEMORIA:]
             self.ultimo_uso = time.monotonic()
             self.on_fine(primo, time.monotonic() - t0, risposta)
@@ -554,12 +636,26 @@ class RisponditoreAbbonamento(Risponditore):
         proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
         await proc.stdin.drain()
         proc.stdin.close()
-        await proc.communicate()
+        out, _ = await proc.communicate()
         self.ultimo_uso = time.monotonic()
+        # Login scaduto, limiti d'uso, ecc.: Claude Code lo segnala nel risultato.
+        for riga in out.decode("utf-8", "replace").splitlines():
+            try:
+                ev = json.loads(riga)
+            except json.JSONDecodeError:
+                continue
+            if ev.get("type") == "result" and ev.get("is_error"):
+                return str(ev.get("result") or ev.get("subtype") or "errore sconosciuto")
+            if ev.get("type") == "assistant" and ev.get("message", {}).get("model") == "<synthetic>":
+                return "".join(b.get("text", "") for b in ev["message"].get("content", []))
+        return None
 
     async def mantieni_cache(self):
-        await self.riscalda_cache()
-        print("[stato] Materiale caricato nella cache di Claude", flush=True)
+        errore = await self.riscalda_cache()
+        if errore:
+            self.on_errore(f"Claude Code: {errore}. Esegui  claude auth login  e riavvia.")
+        else:
+            print("[stato] Materiale caricato nella cache di Claude", flush=True)
         while True:
             await asyncio.sleep(30)
             if self.task and not self.task.done():
@@ -575,14 +671,15 @@ class RisponditoreAbbonamento(Risponditore):
             self.riserva.kill()
             await self.riserva.wait()
 
-    async def _rispondi(self, domanda):
-        testo_utente = domanda
+    async def _rispondi(self, domanda, detto=""):
+        testo_utente = self._con_detto(domanda, detto)
         if self.storia:
             righe = []
             for d, r in self.storia[-SCAMBI_IN_MEMORIA:]:
                 righe += [f"Examiner: {d}", f"Student: {r}"]
             testo_utente = ("Previous exchanges (context only):\n" + "\n".join(righe)
-                            + f"\n\nNew examiner question (automatic transcription): {domanda}")
+                            + "\n\nNew examiner question (automatic transcription): "
+                            + self._con_detto(domanda, detto))
         t0 = time.monotonic()
         primo = None
         testo = []
@@ -622,7 +719,7 @@ class RisponditoreAbbonamento(Risponditore):
                 self.on_errore(f"Claude Code è terminato con errore: {err[-300:] or proc.returncode}")
                 return
             risposta = "".join(testo).strip()
-            if risposta:
+            if risposta and not e_nessuna_domanda(risposta):
                 self.storia = (self.storia + [(domanda, risposta)])[-SCAMBI_IN_MEMORIA:]
             self.ultimo_uso = time.monotonic()
             self.on_fine(primo, time.monotonic() - t0, risposta)
@@ -674,16 +771,17 @@ def carica_parole_chiave():
     return [r.strip() for r in righe if r.strip() and not r.lstrip().startswith("#")][:100]
 
 
-def url_deepgram(rate):
+def url_deepgram(rate, accento_docente=True):
     # DEEPGRAM_LINGUA permette una variante d'accento, es. en-IN (inglese indiano).
-    variante = os.environ.get("DEEPGRAM_LINGUA", "")
+    # Vale solo per il docente: la tua voce usa la lingua base.
+    variante = os.environ.get("DEEPGRAM_LINGUA", "") if accento_docente else ""
     lingua = variante if variante.startswith(LINGUA) else LINGUA
     parametri = [
         ("model", "nova-2"), ("language", lingua), ("encoding", "linear16"),
         ("sample_rate", rate), ("channels", 1), ("interim_results", "true"),
         ("endpointing", 900), ("utterance_end_ms", 1500), ("smart_format", "true"),
     ]
-    parametri += [("keywords", f"{p}:2") for p in carica_parole_chiave()]
+    parametri += [("keywords", f"{p}:1") for p in carica_parole_chiave()]
     return "wss://api.deepgram.com/v1/listen?" + urlencode(parametri)
 
 
@@ -746,13 +844,14 @@ class Frasi:
             self.on_domanda(testo, precedente)
 
 
-async def sessione_deepgram(rate, coda, frasi, stato, interrompi, rms=None):
+async def sessione_deepgram(rate, coda, frasi, stato, interrompi, rms=None,
+                            accento_docente=True):
     """Una connessione WebSocket. Ritorna quando `interrompi` è impostato o se cade."""
     import websockets
 
     chiave = os.environ["DEEPGRAM_API_KEY"]
     try:
-        ws = await websockets.connect(url_deepgram(rate),
+        ws = await websockets.connect(url_deepgram(rate, accento_docente),
                                       additional_headers={"Authorization": f"Token {chiave}"},
                                       open_timeout=10, max_size=None)
     except websockets.exceptions.InvalidStatus as e:
@@ -844,6 +943,9 @@ punto chiave della risposta attesa.
 
 ### Punti deboli e cose da ripassare
 Dove le risposte erano incerte, incomplete o dove il docente ha insistito o corretto.
+Se nel verbale ci sono le righe "Tu hai detto" (trascrizione del microfono dello studente),
+valuta quello che lo studente ha detto davvero, confrontandolo con il materiale e con la
+risposta suggerita.
 
 ### Note
 Altro di utile: richieste del docente, commenti, cose da preparare per la prossima volta.
@@ -894,6 +996,12 @@ class Verbale:
         p = f"{primo:.1f} s" if primo is not None else "?"
         self._scrivi(f"**Risposta suggerita alla domanda delle {self.ora_domanda}** "
                      f"(prima riga dopo {p}):\n\n{testo}\n\n")
+
+    def nessuna_domanda(self):
+        self._scrivi("*Non era una domanda (introduzione o commento): nessuna risposta mostrata.*\n\n")
+
+    def detto(self, testo):
+        self._scrivi(f"**`{ora()}` Tu hai detto:** {testo}\n\n")
 
     def errore(self, msg):
         self._scrivi(f"*`{ora()}` errore:* {msg}\n\n")
@@ -956,14 +1064,18 @@ def elenco_file_materiale(materiale):
 
 class App:
     def __init__(self, ui, system, wav=None, debug_audio=False, abbonamento=False,
-                 verbale=None, elenco_materiale=""):
+                 verbale=None, elenco_materiale="", microfono=True):
         self.ui = ui
         self.wav = wav
         self.debug_audio = debug_audio
         self.verbale = verbale
         self.elenco_materiale = elenco_materiale
+        self.microfono = microfono and not wav
         self.loop = None
         self.riavvia = None
+        self.riavvia_mic = None
+        self.cattura_docente = None
+        self.detto = []        # frasi tue (microfono) dall'ultima domanda del docente
         self.t_domanda = 0.0
         self.risp = crea_risponditore(abbonamento, system, self._inizio, self._token,
                                       self._fine, self._errore)
@@ -982,8 +1094,24 @@ class App:
         if self.verbale:
             self.verbale.commento(t)
 
+    def _detto(self, t, sostituisce=""):
+        """Una tua frase (dal microfono). Se completa la precedente, la sostituisce."""
+        print(f"[tu] {t}", flush=True)
+        if self.detto and t.startswith(self.detto[-1]):
+            self.detto[-1] = t
+        else:
+            self.detto.append(t)
+
+    def _svuota_detto(self):
+        testo = " ".join(self.detto).strip()
+        self.detto = []
+        if testo and self.verbale:
+            self.verbale.detto(testo)
+        return testo
+
     def _domanda(self, t, sostituisce=""):
         print(f"[domanda] {t}", flush=True)
+        detto = self._svuota_detto()
         if self.verbale:
             # "Completa la precedente" solo se il pezzo prima era una domanda, non un "Okay".
             self.verbale.domanda(t, completa_precedente=len(sostituisce.split()) >= PAROLE_MINIME)
@@ -991,17 +1119,40 @@ class App:
         if sostituisce and self.risp.storia and self.risp.storia[-1][0] == sostituisce:
             self.risp.storia.pop()
         self.t_domanda = time.monotonic()
-        self.ui.post("domanda", t)
-        self.risp.chiedi(t)
+        self.risp.chiedi(t, detto)
 
+    # La risposta resta "in sospeso" finché il primo carattere non dice se è il segnale
+    # "nessuna domanda": in quel caso la finestra tiene la risposta precedente.
     def _inizio(self, d):
-        self.ui.post("nuova_risposta")
+        self.in_sospeso = {"domanda": d, "testo": "", "mostrata": False}
         self.ui.post("status", "Sto rispondendo…")
 
     def _token(self, t):
-        self.ui.post("token", t)
+        s = getattr(self, "in_sospeso", None)
+        if s is None or s["mostrata"]:
+            self.ui.post("token", t)
+            return
+        s["testo"] += t
+        if not s["testo"].strip():
+            return
+        if e_nessuna_domanda(s["testo"]):
+            return
+        s["mostrata"] = True
+        self.ui.post("domanda", s["domanda"])
+        self.ui.post("nuova_risposta")
+        self.ui.post("token", s["testo"])
 
     def _fine(self, primo, totale, risposta=""):
+        if e_nessuna_domanda(risposta):
+            s = getattr(self, "in_sospeso", None)
+            if s and s["mostrata"]:
+                # Il segnale è arrivato dopo una frase già mostrata: la tolgo.
+                self.ui.post("nuova_risposta")
+            self.stato("Nessuna domanda rilevata: in ascolto")
+            print(f"[nessuna domanda] {risposta}", flush=True)
+            if self.verbale:
+                self.verbale.nessuna_domanda()
+            return
         p = f"{primo:.1f}" if primo is not None else "?"
         self.stato(f"Risposta: prima riga dopo {p} s dalla fine domanda, completa in {totale:.1f} s")
         if self.verbale and risposta:
@@ -1021,6 +1172,7 @@ class App:
     def richiedi_riavvio_audio(self):
         if self.loop and self.riavvia:
             self.loop.call_soon_threadsafe(self.riavvia.set)
+            self.loop.call_soon_threadsafe(self.riavvia_mic.set)
 
     def chiudi(self):
         """Chiamata dalla UI: restituisce un Future che finisce quando gli appunti sono salvati."""
@@ -1031,6 +1183,7 @@ class App:
     async def _chiudi_sessione(self):
         if self.risp.task and not self.risp.task.done():
             self.risp.task.cancel()
+        self._svuota_detto()
         self.verbale.fine()
         self.stato("Scrivo gli appunti della sessione…")
         try:
@@ -1042,11 +1195,18 @@ class App:
                   f"  {self.verbale.percorso}\n"
                   f"Puoi rigenerarlo con:  python assistente.py --riassumi \"{self.verbale.percorso}\"",
                   flush=True)
+        if hasattr(self.risp, "chiudi"):
+            await self.risp.chiudi()   # niente processi claude di riserva lasciati aperti
 
     async def _main(self):
         self.loop = asyncio.get_running_loop()
         self.riavvia = asyncio.Event()
+        self.riavvia_mic = asyncio.Event()
         self._compiti = [asyncio.create_task(self._verifica_anthropic())]
+        if hasattr(self.ui, "avvia_server"):
+            await self.ui.avvia_server()
+        if self.microfono:
+            self._compiti.append(asyncio.create_task(self._ciclo_microfono()))
         if self.wav:
             await self._ciclo_wav()
         else:
@@ -1074,6 +1234,7 @@ class App:
                 self.stato(f"Audio: {e} · riprovo tra 3 s (F5 per forzare)")
                 await self._pausa_o_riavvio(3)
                 continue
+            self.cattura_docente = cattura
             self.stato(f"Loopback: {cattura.nome} · connessione a Deepgram…")
             try:
                 while not self.riavvia.is_set():
@@ -1094,9 +1255,42 @@ class App:
             self.riavvia.clear()
             self.stato("Riavvio cattura audio…")
 
-    async def _pausa_o_riavvio(self, secondi):
+    async def _ciclo_microfono(self):
+        """Trascrive la tua voce dal microfono predefinito, su una connessione Deepgram a parte.
+        Mentre dalle casse arriva voce il microfono viene silenziato (vedi CatturaLoopback)."""
+        # Anche le tue risposte brevi ("Yes", "Exactly") contano: niente filtro sulle parole.
+        frasi_mie = Frasi(lambda t: None, self._detto, self._detto)
+        attesa = 1
+        while True:
+            coda = asyncio.Queue()
+            cattura = CatturaLoopback(self.loop, coda, microfono=True,
+                                      silenzia_se=lambda: self.cattura_docente)
+            try:
+                cattura.apri()
+            except Exception as e:
+                print(f"[microfono] {e} · riprovo tra 5 s", flush=True)
+                await self._pausa_o_riavvio(5, self.riavvia_mic)
+                continue
+            print(f"[microfono] {cattura.nome} · trascrivo anche la tua voce", flush=True)
+            try:
+                while not self.riavvia_mic.is_set():
+                    try:
+                        await sessione_deepgram(cattura.rate, coda, frasi_mie, lambda s: None,
+                                                self.riavvia_mic, accento_docente=False)
+                        attesa = 1
+                    except ErroreDeepgramFatale:
+                        return  # già segnalato dal canale del docente
+                    except Exception as e:
+                        print(f"[microfono] Deepgram: {descrivi_errore_rete(e)}", flush=True)
+                        await self._pausa_o_riavvio(attesa, self.riavvia_mic)
+                        attesa = min(attesa * 2, 10)
+            finally:
+                cattura.chiudi()
+            self.riavvia_mic.clear()
+
+    async def _pausa_o_riavvio(self, secondi, evento=None):
         try:
-            await asyncio.wait_for(self.riavvia.wait(), secondi)
+            await asyncio.wait_for((evento or self.riavvia).wait(), secondi)
         except asyncio.TimeoutError:
             pass
 
@@ -1191,7 +1385,23 @@ async def solo_audio_debug():
         cattura.chiudi()
 
 
+FILE_LOG = CARTELLA_SESSIONI / "ultimo_avvio.log"
+
+
+def senza_console():
+    return sys.stdout is None or sys.stderr is None
+
+
+def scrivi_su_log():
+    """Avviato con pythonw (nessuna finestra): l'output va in un file di log."""
+    CARTELLA_SESSIONI.mkdir(exist_ok=True)
+    f = open(FILE_LOG, "w", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr = f
+
+
 def main():
+    if senza_console():
+        scrivi_su_log()
     console_utf8()
     ap = argparse.ArgumentParser(description="Assistente per l'orale online.")
     ap.add_argument("--test-wav", metavar="FILE", help="usa un file wav invece del loopback")
@@ -1209,6 +1419,11 @@ def main():
                     help="non salvare il verbale .md della sessione")
     ap.add_argument("--riassumi", metavar="FILE_MD",
                     help="rigenera titolo e appunti di un verbale già salvato")
+    ap.add_argument("--telefono", action="store_true",
+                    help="nessuna finestra sul PC: le risposte compaiono su una pagina "
+                         "aperta dal telefono (stessa rete Wi-Fi)")
+    ap.add_argument("--senza-microfono", action="store_true",
+                    help="non trascrivere la tua voce dal microfono")
     args = ap.parse_args()
 
     if args.lista_dispositivi:
@@ -1280,19 +1495,54 @@ def main():
 
     verbale = None
     if not args.senza_verbale:
+        modalita = f"test con {Path(args.test_wav).name}" if args.test_wav else "live"
         verbale = Verbale({
-            "Modalità": f"test con {Path(args.test_wav).name}" if args.test_wav else "live",
+            "Modalità": modalita + (" · risposte sul telefono" if args.telefono else ""),
             "Lingua": LINGUE[LINGUA],
             "Materiale": f"{cartella} ({len(elenco.splitlines())} file)" if cartella else "",
+            "Tua voce": "non registrata" if args.senza_microfono or args.test_wav
+                        else "trascritta dal microfono",
         })
         print(f"Verbale della sessione: {verbale.percorso}")
 
-    from ui import NoteWindow
     app = None
+    opzioni = dict(wav=args.test_wav, debug_audio=args.debug_audio, abbonamento=abbonamento,
+                   verbale=verbale, elenco_materiale=elenco,
+                   microfono=not args.senza_microfono)
+
+    if args.telefono:
+        from telefono import TelefonoUI, mostra_qr
+
+        async def termina():
+            if app.verbale:
+                await app._chiudi_sessione()
+            elif hasattr(app.risp, "chiudi"):
+                await app.risp.chiudi()
+
+        ui = TelefonoUI(on_termina=termina,
+                        on_riavvia_audio=lambda: app and app.richiedi_riavvio_audio())
+        if not ui.indirizzi:
+            print("ERRORE: il PC non sembra collegato a una rete locale (Wi-Fi/Ethernet).",
+                  file=sys.stderr)
+            return 2
+        app = App(ui, system, **opzioni)
+        app.avvia_thread()
+        # Unica finestra: il QR, che si chiude da sola quando il telefono si collega.
+        if not mostra_qr(ui):
+            print("Finestra del QR chiusa prima che il telefono si collegasse: esco.")
+            return 0
+        print("[telefono] collegato: sul PC non resta nessuna finestra.", flush=True)
+        try:
+            while not ui.fine.wait(0.5):
+                pass
+        except KeyboardInterrupt:
+            pass
+        return 0
+
+    from ui import NoteWindow
     ui = NoteWindow(on_close=lambda: app and app.chiudi(),
                     on_restart_audio=lambda: app and app.richiedi_riavvio_audio())
-    app = App(ui, system, wav=args.test_wav, debug_audio=args.debug_audio,
-              abbonamento=abbonamento, verbale=verbale, elenco_materiale=elenco)
+    app = App(ui, system, **opzioni)
     app.avvia_thread()
     try:
         ui.mainloop()
@@ -1302,4 +1552,17 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    codice = main()
+    if codice and senza_console():
+        # Avviato senza finestra (pythonw): mostro l'errore invece di sparire in silenzio.
+        try:
+            import tkinter.messagebox as mb
+            import tkinter as tk
+            r = tk.Tk()
+            r.withdraw()
+            mb.showerror("Assistente", "L'assistente non è partito.\n\nDettagli in:\n"
+                         f"{FILE_LOG}\n\n" + FILE_LOG.read_text(encoding="utf-8")[-800:])
+            r.destroy()
+        except Exception:
+            pass
+    sys.exit(codice)

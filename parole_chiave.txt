@@ -1,33 +1,22 @@
 # Termini tecnici che il docente potrebbe usare, uno per riga (max 100).
-# Deepgram li riconosce meglio, utile con accenti marcati. Le righe con # sono ignorate.
-AES
-S-box
-SubBytes
-side-channel
-DPA
-differential power analysis
-correlation power analysis
-Pearson correlation
-Hamming weight
-Hamming distance
-power traces
-leakage
-masking
-masked
-shares
-Boolean masking
-secret sharing
-threshold scheme
-Shamir
-XOR
-higher-order
-first-order
-key byte
-plaintext
-ciphertext
-confidentiality
-hierarchical
-LLM
-Gemini
-president
-generals
+# Deepgram li favorisce un po' (peso basso), utile per nomi propri e sigle.
+# ATTENZIONE: metti solo termini specifici e poco ambigui. Parole comuni o corte
+# (F1, PCA, ReLU, dropout, connection, validation…) vengono inserite dove il docente
+# non le ha dette: in una prova reale "detection" diventava "connection".
+# Le righe con # sono ignorate. Lista per l'orale di Computer Vision (FER-2013);
+# quella di Adv. Cyber è in parole_chiave_cyber.txt.
+FER-2013
+HOG
+LinearSVC
+ResNet-Lite
+MobileNetV2
+Grad-CAM
+label smoothing
+AdamW
+matrice di confusione
+global average pooling
+scikit-learn
+TensorFlow
+Keras
+Kaggle
+Colab
